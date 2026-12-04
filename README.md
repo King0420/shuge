@@ -7,8 +7,8 @@
 
 ## 下载即用
 
-到 [Releases](../../releases/latest) 下载 **`Shuge-1.0.exe`**（即书阁主程序，约 20 MB，单文件，内置内核，无需安装 Python 或 Go）。
-旁边附 `Shuge-1.0-manual.txt`，是首次使用的图文说明（GitHub 的 Release 资产名只接受 ASCII，所以文件名叫 `Shuge`，程序里显示的仍是「书阁」）。
+到 [Releases](../../releases/latest) 下载 **`Shuge-1.0.1.exe`**（即书阁主程序，约 20 MB，单文件，内置内核，无需安装 Python 或 Go）。
+旁边附 `Shuge-1.0.1-manual.txt`，是首次使用的图文说明（GitHub 的 Release 资产名只接受 ASCII，所以文件名叫 `Shuge`，程序里显示的仍是「书阁」）。
 
 书阁没有代码签名，第一次运行 Windows 可能提示「已保护你的电脑」，点「更多信息 → 仍要运行」即可；
 也可以在文件属性里勾选「解除锁定」再打开。
