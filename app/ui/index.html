@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>书阁 · Z-Library 桌面客户端</title>
+<link rel="stylesheet" href="app.css" />
+</head>
+<body>
+<div class="shell">
+
+  <!-- ------------------------------------------------------------ sidebar -->
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">书</div>
+      <div class="brand-text">
+        <strong>书阁</strong>
+        <span>Z-Library 桌面版</span>
+      </div>
+    </div>
+
+    <nav class="nav" id="nav">
+      <button class="nav-item is-active" data-view="search">
+        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/></svg>
+        <span>搜索图书</span>
+      </button>
+      <button class="nav-item" data-view="favorites">
+        <svg viewBox="0 0 24 24"><path d="M12 20s-7-4.4-7-9.4A4.1 4.1 0 0 1 12 7a4.1 4.1 0 0 1 7 3.6c0 5-7 9.4-7 9.4z"/></svg>
+        <span>我的收藏</span>
+      </button>
+      <button class="nav-item" data-view="recommended">
+        <svg viewBox="0 0 24 24"><path d="M12 3l2 5.6L20 10l-4.4 3.5L17 20l-5-3.2L7 20l1.4-6.5L4 10l6-.4z"/></svg>
+        <span>为你推荐</span>
+      </button>
+      <button class="nav-item" data-view="popular">
+        <svg viewBox="0 0 24 24"><path d="M12 3c1 4-2 5-2 8a4 4 0 0 0 8 0c0-1-.4-2-1-3 2 1.4 3 3.4 3 5.6A8 6 0 0 1 4 16.6C4 12.8 7 9 12 3z"/></svg>
+        <span>热门榜单</span>
+      </button>
+      <button class="nav-item" data-view="history">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v4.5l3 2"/></svg>
+        <span>下载历史</span>
+      </button>
+      <div class="nav-sep"></div>
+      <button class="nav-item" data-view="settings">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2 2 2 0 1 1-4 0 1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.7 1.7 0 0 0 3 15a2 2 0 1 1 0-4 1.7 1.7 0 0 0 1.4-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.7 1.7 0 0 0 10 4a2 2 0 1 1 4 0 1.7 1.7 0 0 0 2.9 1.4l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.7 1.7 0 0 0 21 11a2 2 0 1 1 0 4z"/></svg>
+        <span>设置</span>
+      </button>
+    </nav>
+
+    <div class="account" id="account">
+      <div class="account-top">
+        <div class="avatar" id="avatar">访</div>
+        <div class="account-id">
+          <strong id="accountName">未登录</strong>
+          <span id="accountMail">点击右上角登录</span>
+        </div>
+      </div>
+      <div class="quota">
+        <div class="quota-text"><span>今日下载额度</span><b id="quotaText">—</b></div>
+        <div class="quota-bar"><i id="quotaBar" style="width:0%"></i></div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- --------------------------------------------------------------- main -->
+  <main class="main">
+    <header class="topbar">
+      <form class="searchbox" id="searchForm" autocomplete="off">
+        <svg viewBox="0 0 24 24" class="search-icon"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/></svg>
+        <input id="searchInput" type="search" placeholder="搜索书名、作者或 ISBN，回车开始搜索" spellcheck="false" />
+        <button class="btn btn-primary" type="submit">搜索</button>
+      </form>
+      <div class="top-actions">
+        <button class="icon-btn" id="refreshBtn" title="刷新">
+          <svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.6"/><path d="M20 4v7h-7"/></svg>
+        </button>
+        <button class="icon-btn dock-btn" id="dockToggle" title="下载队列">
+          <svg viewBox="0 0 24 24"><path d="M12 4v10"/><path d="M8 11l4 4 4-4"/><path d="M4 19h16"/></svg>
+          <span class="dot" id="dockDot" hidden></span>
+        </button>
+      </div>
+    </header>
+
+    <div class="filterbar" id="filterbar">
+      <div class="chips" id="extChips">
+        <button class="chip is-on" data-ext="">全部格式</button>
+        <button class="chip" data-ext="epub">EPUB</button>
+        <button class="chip" data-ext="pdf">PDF</button>
+        <button class="chip" data-ext="mobi">MOBI</button>
+        <button class="chip" data-ext="azw3">AZW3</button>
+      </div>
+      <div class="filter-right">
+        <label class="select">
+          <select id="langSelect"><option value="">全部语言</option></select>
+        </label>
+        <label class="select">
+          <select id="orderSelect"></select>
+        </label>
+        <button class="chip chip-more" id="moreBtn">更多筛选</button>
+      </div>
+      <div class="more-panel" id="morePanel" hidden>
+        <label>出版年份 <input id="fromYear" type="number" placeholder="起始" min="0" max="2100" /> — <input id="toYear" type="number" placeholder="截止" min="0" max="2100" /></label>
+        <label class="check"><input type="checkbox" id="exactMatch" /> 精确匹配书名</label>
+        <div class="more-actions">
+          <button class="btn btn-ghost" id="clearFilters">重置</button>
+          <button class="btn btn-primary" id="applyFilters">应用</button>
+        </div>
+      </div>
+    </div>
+
+    <section class="content" id="content">
+      <div class="view-head">
+        <div>
+          <h1 id="viewTitle">搜索图书</h1>
+          <p id="viewSub">输入书名、作者或 ISBN，从 Z-Library 找到你要的那一本。</p>
+        </div>
+        <div class="head-extra" id="headExtra"></div>
+      </div>
+      <div id="viewBody" class="view-body"></div>
+    </section>
+
+    <footer class="pager" id="pager" hidden>
+      <button class="btn btn-ghost" id="prevPage">上一页</button>
+      <span id="pageInfo">第 1 页</span>
+      <button class="btn btn-ghost" id="nextPage">下一页</button>
+    </footer>
+  </main>
+
+  <!-- ------------------------------------------------------------- drawer -->
+  <div class="drawer-scrim" id="drawerScrim" hidden></div>
+  <aside class="drawer" id="drawer" hidden>
+    <button class="drawer-close" id="drawerClose" title="关闭">×</button>
+    <div id="drawerBody"></div>
+  </aside>
+
+  <!-- ---------------------------------------------------------------- dock -->
+  <section class="dock" id="dock" hidden>
+    <header>
+      <strong>下载队列</strong>
+      <div class="dock-actions">
+        <button class="link" id="clearJobs">清除已完成</button>
+        <button class="link" id="dockClose">收起</button>
+      </div>
+    </header>
+    <div class="dock-list" id="dockList"></div>
+  </section>
+
+  <!-- --------------------------------------------------------------- modal -->
+  <div class="modal" id="onboarding" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <div class="brand-mark big">书</div>
+        <div>
+          <h2>欢迎使用书阁</h2>
+          <p>先连接一条可用线路，用你自己的 Z-Library 账号登录。账号只保存在这台电脑上。</p>
+        </div>
+      </div>
+
+      <ol class="steps">
+        <li class="step is-active" id="stepDot1"><b>1</b> 选择线路</li>
+        <li class="step" id="stepDot2"><b>2</b> 登录账号</li>
+      </ol>
+
+      <div class="modal-body">
+        <section id="step1">
+          <div class="row-between">
+            <label class="field-label">可用线路</label>
+            <div class="row-tools">
+              <button class="btn btn-ghost small" id="autoDomain">自动选择</button>
+              <button class="btn btn-ghost small" id="scanDomains">测试全部</button>
+            </div>
+          </div>
+          <div class="line-list" id="domainList"><div class="hint">正在测试线路，通常几秒就好…</div></div>
+          <div class="line-add">
+            <input class="input" id="manualDomain" placeholder="手动添加线路，例如 https://zlib.bz" />
+            <button class="btn btn-ghost small" id="testManual">添加并测试</button>
+          </div>
+          <div class="line-note" id="manualNote" hidden></div>
+          <div class="modal-actions">
+            <button class="btn btn-primary wide" id="toStep2">下一步</button>
+          </div>
+        </section>
+
+        <section id="step2" hidden>
+          <div class="domain-picked"><span>线路</span><b id="pickedDomain">—</b></div>
+          <label class="field-label">邮箱</label>
+          <input class="input" id="loginEmail" type="email" placeholder="你在 Z-Library 注册的邮箱" autocomplete="username" />
+          <label class="field-label">密码</label>
+          <input class="input" id="loginPassword" type="password" placeholder="账号密码" autocomplete="current-password" />
+          <div class="form-error" id="loginError" hidden></div>
+          <div class="modal-actions split">
+            <button class="btn btn-ghost" id="backStep1">上一步</button>
+            <button class="btn btn-primary" id="doLogin">登录</button>
+          </div>
+          <div class="alt-login">
+            <span>已经有浏览器会话？</span>
+            <button class="link" id="importCookies">导入 cookies.txt</button>
+          </div>
+          <p class="fineprint">登录信息通过本机内置组件提交，不会上传到任何第三方服务器。请遵守所在地区的版权法规，仅下载你有权获取的内容。</p>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal" id="wereadModal" hidden>
+    <div class="modal-card narrow">
+      <div class="modal-head">
+        <div class="brand-mark big">微</div>
+        <div>
+          <h2>扫码登录微信读书</h2>
+          <p>用手机微信扫一扫下面的二维码，并在微信里确认，登录会自动完成。</p>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="qr-wrap" id="wereadQr"><div class="hint">正在获取二维码…</div></div>
+        <p class="qr-status" id="wereadStatus">正在获取二维码…</p>
+        <div class="modal-actions split">
+          <button class="btn btn-ghost" id="wereadClose">关闭</button>
+          <button class="btn btn-primary" id="wereadRefresh">刷新二维码</button>
+        </div>
+        <p class="fineprint">微信读书没有公开的上传接口，书阁使用其电纸书端的登录方式。若提示需要验证，请在微信读书 App 中留意通知。</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts"></div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

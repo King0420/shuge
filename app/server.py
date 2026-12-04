@@ -1,0 +1,777 @@
+"""Local HTTP API + static file server backing the desktop UI."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import mimetypes
+import os
+import threading
+import time
+import traceback
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from . import domains as lines
+from . import zlibcli
+from .jobs import DownloadManager
+from .prefs import DEMO_DOWNLOAD_DIR, Prefs
+from .weread import WeReadLogin
+from .zlibcli import EXTENSIONS, LANGUAGES, ORDERS, Zlib, ZlibError, data_dir, find_cli
+
+APP_NAME = "书阁"
+APP_SUBTITLE = "Z-Library 桌面客户端"
+
+
+def _bool(value) -> bool:
+    return str(value).lower() in ("1", "true", "yes", "on")
+
+
+def _select_in_explorer(target: Path) -> bool:
+    """Open the folder holding `target` and highlight the file itself.
+
+    Shelling out to `explorer /select,<path>` looks tempting but Explorer parses
+    that switch by splitting on spaces, so any path with a space silently opens
+    the "Documents" folder instead — and book filenames always have spaces.
+    SHOpenFolderAndSelectItems takes a PIDL, so spaces, commas and CJK are fine.
+    """
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+
+        shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+        shell32.ILCreateFromPathW.argtypes = [wintypes.LPCWSTR]
+        shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+        shell32.SHOpenFolderAndSelectItems.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint
+        ]
+        shell32.ILFree.argtypes = [ctypes.c_void_p]
+        ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        ole32.CoInitializeEx.restype = ctypes.c_long
+        ole32.CoUninitialize.argtypes = []
+
+        hr_init = ole32.CoInitializeEx(None, 0x2)  # STA
+        owns_com = hr_init in (0, 1)  # S_OK / S_FALSE
+        pidl = shell32.ILCreateFromPathW(str(target))
+        if not pidl:
+            if owns_com:
+                ole32.CoUninitialize()
+            return False
+        try:
+            hr = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+        finally:
+            shell32.ILFree(pidl)
+            if owns_com:
+                ole32.CoUninitialize()
+        return hr == 0
+    except Exception:
+        return False
+
+
+class App:
+    def __init__(self, demo: bool = False, picker=None):
+        self.demo = demo
+        # 演示模式绝不动用户真实配置：否则截图和试玩会把设置改掉。
+        self.prefs = Prefs(persist=not demo)
+        if demo:
+            self.prefs.update({"download_dir": DEMO_DOWNLOAD_DIR, "onboarded": True})
+        self.cli = Zlib()
+        self.cover_dir = data_dir() / "covers"
+        self.cover_dir.mkdir(parents=True, exist_ok=True)
+        self.profile_cache: tuple[float, dict] | None = None
+        self.weread_cache: tuple[float, str] | None = None
+        self.weread_login = WeReadLogin(self.cli)
+        self.picker = picker
+        self.jobs = DownloadManager(self.cli, self.prefs.all, lambda _event: None)
+        candidates = [Path(__file__).resolve().parent / "ui", zlibcli.app_root() / "app" / "ui", zlibcli.app_root() / "ui"]
+        self.ui_dir = next((path for path in candidates if path.is_dir()), candidates[0])
+
+    # ------------------------------------------------------------------ helpers
+    def domain(self) -> str:
+        return self.prefs.get("domain", "") or ""
+
+    def proxy(self) -> str:
+        return self.prefs.get("proxy", "") or ""
+
+    def profile(self, force: bool = False) -> dict | None:
+        if self.demo:
+            from .demo import DEMO_PROFILE
+
+            return DEMO_PROFILE
+        if not force and self.profile_cache and time.time() - self.profile_cache[0] < 60:
+            return self.profile_cache[1]
+        try:
+            profile = self.cli.profile(self.domain(), self.proxy())
+        except ZlibError:
+            return None
+        self.profile_cache = (time.time(), profile)
+        return profile
+
+    def weread_account(self, force: bool = False, logged_in: bool = True) -> str:
+        if self.demo:
+            return "微信读书用户"
+        if not logged_in:
+            return ""
+        if not force and self.weread_cache and time.time() - self.weread_cache[0] < 120:
+            return self.weread_cache[1]
+        name = self.cli.weread_account()
+        self.weread_cache = (time.time(), name)
+        return name
+
+    def pick_folder(self, initial: str) -> str:
+        if self.picker:
+            try:
+                return self.picker(initial) or ""
+            except Exception:
+                pass
+        try:
+            return _tk_folder(initial)
+        except Exception:
+            return ""
+
+    def pick_file(self) -> str:
+        try:
+            return _tk_file()
+        except Exception:
+            return ""
+
+    # ------------------------------------------------------------------- lines
+    def _line_entry(self, line: str, source: str, tests: dict) -> dict:
+        test = tests.get(line) if isinstance(tests.get(line), dict) else {}
+        return {
+            "domain": line,
+            "host": lines.host_of(line),
+            "source": source,
+            "current": line == self.domain(),
+            "status": "ok" if test.get("ok") else ("fail" if test else "unknown"),
+            "ms": int(test.get("ms") or 0),
+            "http_status": int(test.get("http_status") or 0),
+            "error": test.get("error") or "",
+            "tested": test.get("at") or 0,
+        }
+
+    def line_inventory(self) -> list[dict]:
+        """Built-in + discovered + custom lines, deduped, with the last test result."""
+        tests = self.prefs.get("domain_tests")
+        if not isinstance(tests, dict):
+            tests = {}
+        sources: list[tuple[str, str]] = [(item, "builtin") for item in lines.BUILTIN]
+        sources += [(item, "discovered") for item in self.prefs.get("discovered_domains") or []]
+        sources += [(item, "custom") for item in self.prefs.get("custom_domains") or []]
+        seen: set[str] = set()
+        items: list[dict] = []
+        for raw, source in sources:
+            line = lines.normalize(raw)
+            if not line or line in seen:
+                continue
+            seen.add(line)
+            items.append(self._line_entry(line, source, tests))
+        current = self.domain()
+        if current and current not in seen:
+            items.insert(0, self._line_entry(current, "manual", tests))
+        return items
+
+    def lines_payload(self, items: list[dict] | None = None) -> dict:
+        items = self.line_inventory() if items is None else items
+        healthy = sorted((item for item in items if item["status"] == "ok"), key=lambda item: item["ms"])
+        return {
+            "current": self.domain(),
+            "domains": items,
+            "healthy": len(healthy),
+            "best": healthy[0]["domain"] if healthy else "",
+        }
+
+    def _remember_tests(self, results: list[dict]) -> None:
+        tests = dict(self.prefs.get("domain_tests") or {})
+        now = time.time()
+        for result in results:
+            line = result.get("domain")
+            if not line:
+                continue
+            tests[line] = {
+                "ok": bool(result.get("ok")),
+                "ms": int(result.get("ms") or 0),
+                "http_status": int(result.get("http_status") or 0),
+                "error": result.get("error") or "",
+                "at": now,
+            }
+        # Keep the file small: keep the 40 most recent entries.
+        if len(tests) > 40:
+            ordered = sorted(tests.items(), key=lambda kv: kv[1].get("at") or 0, reverse=True)[:40]
+            tests = dict(ordered)
+        self.prefs.update({"domain_tests": tests})
+
+    def test_line(self, domain: str, proxy: str | None = None) -> dict:
+        line = lines.normalize(domain)
+        if not line:
+            raise ZlibError("线路地址格式不对，请填完整地址，例如 https://zlib.bz", "", "error")
+        result = lines.probe(line, self.proxy() if proxy is None else proxy)
+        self._remember_tests([result])
+        return {"result": result, **self.lines_payload()}
+
+    def scan_lines(self, proxy: str | None = None) -> dict:
+        """Test every known line, pick up newly published mirrors, remember results."""
+        proxy = self.proxy() if proxy is None else proxy
+        known = self.line_inventory()
+        results = lines.probe_all([item["domain"] for item in known], proxy)
+
+        discovered: list[str] = []
+        for result in results:
+            for mirror in result.get("mirrors") or []:
+                if mirror not in discovered:
+                    discovered.append(mirror)
+        extra_pending = [m for m in discovered if m not in {item["domain"] for item in known}]
+        extra = lines.probe_all(extra_pending[:6], proxy) if extra_pending else []
+
+        merged = results + extra
+        merged.sort(key=lambda item: (0 if item["ok"] else 1, item["ms"] if item["ok"] else 0, item["domain"]))
+        self._remember_tests(merged)
+
+        stored = [lines.normalize(d) for d in self.prefs.get("discovered_domains") or []]
+        for mirror in discovered:
+            if mirror not in stored:
+                stored.append(mirror)
+        self.prefs.update({"discovered_domains": [d for d in stored if d][-40:]})
+        return self.lines_payload()
+
+    def select_line(self, domain: str) -> dict:
+        line = lines.normalize(domain)
+        if not line:
+            raise ZlibError("线路地址格式不对，请填完整地址，例如 https://zlib.bz", "", "error")
+        if line != self.domain():
+            self.prefs.update({"domain": line})
+            self.profile_cache = None
+            self.weread_cache = None
+        return self.lines_payload()
+
+    def add_line(self, domain: str, proxy: str | None = None) -> dict:
+        line = lines.normalize(domain)
+        if not line:
+            raise ZlibError("线路地址格式不对，请填完整地址，例如 https://zlib.bz", "", "error")
+        known = {item["domain"] for item in self.line_inventory()}
+        if line not in known:
+            custom = [d for d in self.prefs.get("custom_domains") or [] if d]
+            custom.append(line)
+            self.prefs.update({"custom_domains": custom})
+        result = lines.probe(line, self.proxy() if proxy is None else proxy)
+        self._remember_tests([result])
+        return {"result": result, **self.lines_payload()}
+
+    def remove_line(self, domain: str) -> dict:
+        line = lines.normalize(domain)
+        custom = [d for d in self.prefs.get("custom_domains") or [] if lines.normalize(d) != line]
+        discovered = [d for d in self.prefs.get("discovered_domains") or [] if lines.normalize(d) != line]
+        self.prefs.update({"custom_domains": custom, "discovered_domains": discovered})
+        if self.domain() == line:
+            healthy = sorted(
+                (item for item in self.line_inventory() if item["status"] == "ok"), key=lambda item: item["ms"]
+            )
+            self.prefs.update({"domain": healthy[0]["domain"] if healthy else ""})
+            self.profile_cache = None
+        return self.lines_payload()
+
+    def autofix_line(self) -> None:
+        """If the saved line is dead, silently move to the fastest working one."""
+        if self.demo or not self.prefs.get("onboarded"):
+            return
+        current = self.domain()
+        if not current:
+            return
+        result = lines.probe(current, self.proxy(), timeout=5)
+        self._remember_tests([result])
+        if result["ok"]:
+            return
+        best = self.scan_lines().get("best") or ""
+        if best and best != current:
+            self.select_line(best)
+
+    def state(self, force: bool = False) -> dict:
+        if self.demo and not self.prefs.get("domain"):
+            self.prefs.update({"domain": "https://z-lib.gd"})
+        profile = self.profile(force=force)
+        logged_in = bool(profile)
+        weread = self.weread_account(force=force, logged_in=logged_in)
+        return {
+            "app": {"name": APP_NAME, "subtitle": APP_SUBTITLE, "version": self.cli.version()},
+            "loggedIn": logged_in,
+            "profile": profile or {},
+            "weread": weread,
+            "prefs": self.prefs.all(),
+            "downloadDir": self.prefs.resolve_download_dir(),
+            "options": {
+                "extensions": EXTENSIONS,
+                "languages": LANGUAGES,
+                "orders": ORDERS,
+            },
+            "demo": self.demo,
+        }
+
+
+class Handler(BaseHTTPRequestHandler):
+    app: App
+    server_version = "Shuge/1.0"
+
+    # -------------------------------------------------------------- transport
+    def log_message(self, fmt, *args):  # keep the console quiet
+        pass
+
+    def _send(self, status: int, body: bytes, content_type: str, extra: dict | None = None):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError):
+            pass
+
+    def json(self, data, status: int = 200):
+        payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self._send(status, payload, "application/json; charset=utf-8")
+
+    def fail(self, message: str, detail: str = "", kind: str = "error", status: int = 400):
+        self.json({"error": message, "detail": detail, "kind": kind}, status)
+
+    def body(self) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        if not length:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def query(self) -> dict[str, list[str]]:
+        parsed = urllib.parse.urlparse(self.path)
+        return urllib.parse.parse_qs(parsed.query)
+
+    # ------------------------------------------------------------------- routes
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path).path
+        try:
+            if path.startswith("/api/"):
+                self.route_get(path)
+            else:
+                self.serve_static(path)
+        except ZlibError as exc:
+            self.fail(exc.message, exc.detail, exc.kind)
+        except Exception:
+            traceback.print_exc()
+            self.fail("内部错误，请重试。", traceback.format_exc()[-600:])
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        try:
+            self.route_post(path)
+        except ZlibError as exc:
+            self.fail(exc.message, exc.detail, exc.kind)
+        except Exception:
+            traceback.print_exc()
+            self.fail("内部错误，请重试。", traceback.format_exc()[-600:])
+
+    def route_get(self, path: str):
+        app = self.app
+        q = self.query()
+
+        def one(name: str, default: str = "") -> str:
+            values = q.get(name) or []
+            return values[0] if values else default
+
+        if path == "/api/state":
+            self.json(app.state(force=_bool(one("refresh"))))
+        elif path == "/api/search":
+            query = one("q").strip()
+            if not query:
+                self.fail("请输入要搜索的书名、作者或 ISBN。")
+                return
+            if app.demo:
+                from .demo import demo_search
+
+                self.json(demo_search(query, int(one("page", "1") or 1)))
+                return
+            exts = [e for e in one("ext").split(",") if e]
+            langs = [l for l in one("lang").split(",") if l]
+            page = max(1, int(one("page", "1") or 1))
+            count = max(1, min(50, int(one("count", "30") or 30)))
+            result = app.cli.search(
+                query,
+                page=page,
+                count=count,
+                exts=exts,
+                langs=langs,
+                from_year=int(one("from", "0") or 0),
+                to_year=int(one("to", "0") or 0),
+                order=one("order"),
+                exact=_bool(one("exact")),
+                domain=app.domain(),
+                proxy=app.proxy(),
+            )
+            self.json(result)
+        elif path == "/api/feed":
+            kind = one("kind", "favorites")
+            page = max(1, int(one("page", "1") or 1))
+            if app.demo:
+                from .demo import demo_feed
+
+                self.json(demo_feed(kind, page))
+                return
+            if kind == "favorites":
+                self.json(app.cli.favorites(page, app.domain(), app.proxy()))
+            elif kind == "history":
+                self.json(app.cli.history(page, app.domain(), app.proxy()))
+            elif kind == "recommended":
+                self.json(app.cli.recommended(app.domain(), app.proxy()))
+            elif kind == "popular":
+                self.json(app.cli.most_popular(app.domain(), app.proxy()))
+            else:
+                self.fail("未知的列表类型。")
+        elif path == "/api/weread/login":
+            self.json(app.weread_login.snapshot())
+        elif path == "/api/jobs":
+            if app.demo:
+                from .demo import DEMO_JOBS
+
+                self.json({"jobs": DEMO_JOBS})
+                return
+            self.json({"jobs": app.jobs.snapshot()})
+        elif path == "/api/domains":
+            if app.demo:
+                from .demo import DEMO_DOMAINS
+
+                self.json({
+                    "current": app.domain(),
+                    "domains": [
+                        {
+                            "domain": item["domain"],
+                            "host": lines.host_of(item["domain"]),
+                            "source": "builtin",
+                            "current": item["domain"] == app.domain(),
+                            "status": "ok",
+                            "ms": 420,
+                            "http_status": 200,
+                            "error": "",
+                            "tested": time.time(),
+                        }
+                        for item in DEMO_DOMAINS
+                    ],
+                    "healthy": len(DEMO_DOMAINS),
+                    "best": DEMO_DOMAINS[0]["domain"] if DEMO_DOMAINS else "",
+                })
+                return
+            self.json(app.lines_payload())
+        elif path == "/api/cover":
+            self.serve_cover(one("u"), one("ref"))
+        else:
+            self.fail("接口不存在。", path, status=404)
+
+    def route_post(self, path: str):
+        app = self.app
+        body = self.body()
+        if path == "/api/domains/scan":
+            if app.demo:
+                self.json(app.lines_payload())
+                return
+            self.json(app.scan_lines((body.get("proxy") or "").strip() or None))
+        elif path == "/api/domains/test":
+            if app.demo:
+                self.json(app.lines_payload())
+                return
+            self.json(app.test_line(body.get("domain") or "", (body.get("proxy") or "").strip() or None))
+        elif path == "/api/domains/select":
+            self.json(app.select_line(body.get("domain") or ""))
+        elif path == "/api/domains/auto":
+            if app.demo:
+                self.json(app.lines_payload())
+                return
+            payload = app.scan_lines((body.get("proxy") or "").strip() or None)
+            if payload.get("best"):
+                payload = app.select_line(payload["best"])
+            self.json(payload)
+        elif path == "/api/domains/add":
+            if app.demo:
+                self.json(app.lines_payload())
+                return
+            self.json(app.add_line(body.get("domain") or "", (body.get("proxy") or "").strip() or None))
+        elif path == "/api/domains/remove":
+            self.json(app.remove_line(body.get("domain") or ""))
+        elif path == "/api/doctor":
+            proxy = (body.get("proxy") or "").strip()
+            if app.demo:
+                from .demo import DEMO_DOMAINS
+
+                self.json({"domains": DEMO_DOMAINS})
+                return
+            domains = app.cli.doctor(proxy)
+            self.json({"domains": domains})
+        elif path == "/api/login":
+            domain = (body.get("domain") or "").strip().rstrip("/")
+            email = (body.get("email") or "").strip()
+            password = body.get("password") or ""
+            if not domain or not email or not password:
+                self.fail("请填写线路、邮箱和密码。")
+                return
+            if app.demo:
+                self.json({"ok": True})
+                return
+            app.cli.login(domain, email, password)
+            app.prefs.update({"domain": domain, "onboarded": True})
+            app.profile_cache = None
+            self.json({"ok": True, "state": app.state(force=True)})
+        elif path == "/api/login-cookies":
+            domain = (body.get("domain") or "").strip().rstrip("/")
+            cookie_path = (body.get("path") or "").strip()
+            if not domain or not cookie_path:
+                self.fail("请选择 cookies.txt 文件。")
+                return
+            app.cli.login_cookies(domain, cookie_path)
+            app.prefs.update({"domain": domain, "onboarded": True})
+            app.profile_cache = None
+            self.json({"ok": True, "state": app.state(force=True)})
+        elif path == "/api/logout":
+            app.cli.logout()
+            app.profile_cache = None
+            app.weread_cache = None
+            self.json({"ok": True})
+        elif path == "/api/weread/login":
+            self.json(app.weread_login.restart() if body.get("restart") else app.weread_login.start())
+        elif path == "/api/weread/cancel":
+            app.weread_login.cancel()
+            self.json({"ok": True})
+        elif path == "/api/weread/logout":
+            app.weread_login.logout()
+            app.weread_cache = None
+            self.json({"ok": True})
+        elif path == "/api/settings":
+            patch = body.get("patch") or {}
+            clean = {}
+            if "domain" in patch:
+                clean["domain"] = (patch.get("domain") or "").strip().rstrip("/")
+            if "proxy" in patch:
+                clean["proxy"] = (patch.get("proxy") or "").strip()
+            if "download_dir" in patch:
+                clean["download_dir"] = (patch.get("download_dir") or "").strip()
+            if "ext" in patch:
+                clean["ext"] = [e for e in patch.get("ext") or [] if e in EXTENSIONS]
+            if "lang" in patch:
+                clean["lang"] = [l for l in patch.get("lang") or [] if l in dict(LANGUAGES)]
+            if "order" in patch:
+                clean["order"] = patch.get("order") or "popular"
+            if "weread" in patch:
+                clean["weread"] = bool(patch.get("weread"))
+            if "page_size" in patch:
+                clean["page_size"] = max(10, min(50, int(patch.get("page_size") or 30)))
+            app.prefs.update(clean)
+            app.profile_cache = None
+            if "domain" in clean or "proxy" in clean:
+                app.weread_cache = None
+            self.json({"ok": True, "state": app.state()})
+        elif path == "/api/download":
+            book = body.get("book") or {}
+            if not book.get("id"):
+                self.fail("这本书缺少下载编号，请刷新列表后重试。")
+                return
+            directory = (body.get("dir") or app.prefs.resolve_download_dir()).strip()
+            if app.demo:
+                job = {
+                    "id": "demo",
+                    "book_id": book.get("id"),
+                    "title": book.get("name", ""),
+                    "authors": book.get("authors", []),
+                    "cover": book.get("cover", ""),
+                    "extension": book.get("extension", ""),
+                    "size": book.get("size", ""),
+                    "status": "running",
+                    "percent": 42.0,
+                    "mb_done": "4.2",
+                    "mb_total": "10.0",
+                    "path": "",
+                    "error": "",
+                    "detail": "",
+                    "note": "演示模式",
+                    "created": time.time(),
+                    "finished": None,
+                }
+                self.json({"job": job})
+                return
+            want_weread = bool(body.get("weread")) or bool(app.prefs.get("weread"))
+            if want_weread and not app.weread_account():
+                raise ZlibError("微信读书还没登录，请先在「设置 → 账号」里扫码登录。", "", "weread")
+            job = app.jobs.add(book, directory, weread=want_weread)
+            self.json({"job": job})
+        elif path == "/api/jobs/cancel":
+            app.jobs.cancel(body.get("id") or "")
+            self.json({"ok": True})
+        elif path == "/api/jobs/clear":
+            app.jobs.clear_finished()
+            self.json({"ok": True})
+        elif path == "/api/pick-folder":
+            self.json({"path": app.pick_folder((body.get("initial") or app.prefs.resolve_download_dir()))})
+        elif path == "/api/pick-file":
+            self.json({"path": app.pick_file()})
+        elif path == "/api/open":
+            self.open_path(body.get("path") or "", reveal=_bool(body.get("reveal")))
+        elif path == "/api/open-url":
+            url = body.get("url") or ""
+            if not url.startswith(("http://", "https://")):
+                self.fail("链接无效。")
+                return
+            os.startfile(url)  # noqa: S606 - opening the user's browser is the intent
+            self.json({"ok": True})
+        elif path == "/api/quit":
+            self.json({"ok": True})
+            threading.Timer(0.3, lambda: os._exit(0)).start()
+        else:
+            self.fail("接口不存在。", path, status=404)
+
+    # ------------------------------------------------------------------- assets
+    def serve_static(self, path: str):
+        if path in ("/", ""):
+            path = "/index.html"
+        rel = path.lstrip("/")
+        base = self.app.ui_dir.resolve()
+        target = (base / rel).resolve()
+        if not str(target).startswith(str(base)) or not target.is_file():
+            self._send(404, b"Not found", "text/plain; charset=utf-8")
+            return
+        content_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        if target.suffix in (".js", ".css", ".html"):
+            content_type += "; charset=utf-8"
+        self._send(200, target.read_bytes(), content_type)
+
+    def serve_cover(self, url: str, ref: str):
+        if not url:
+            self._send(404, b"", "text/plain")
+            return
+        if url.startswith("/"):
+            url = (self.app.domain() or "").rstrip("/") + url
+        if not url.startswith(("http://", "https://")):
+            self._send(404, b"", "text/plain")
+            return
+        digest = hashlib.sha1(url.encode("utf-8")).hexdigest()
+        cached = list(self.app.cover_dir.glob(digest + ".*"))
+        if cached:
+            data = cached[0].read_bytes()
+            self._send(200, data, mimetypes.guess_type(cached[0].name)[0] or "image/jpeg")
+            return
+        try:
+            request = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+                    "Referer": (self.app.domain() or "https://z-lib.io") + "/",
+                    "Accept": "image/avif,image/webp,image/jpeg,image/png,*/*",
+                },
+            )
+            with urllib.request.urlopen(request, timeout=20) as response:
+                data = response.read(4 * 1024 * 1024)
+                ctype = response.headers.get("Content-Type", "image/jpeg").split(";")[0]
+        except Exception:
+            self._send(404, b"", "text/plain")
+            return
+        if not data or len(data) < 512:
+            self._send(404, b"", "text/plain")
+            return
+        ext = {"image/png": ".png", "image/webp": ".webp", "image/gif": ".gif"}.get(ctype, ".jpg")
+        try:
+            (self.app.cover_dir / (digest + ext)).write_bytes(data)
+        except OSError:
+            pass
+        self._send(200, data, ctype)
+
+    # ------------------------------------------------------------------ actions
+    def open_path(self, path: str, reveal: bool = False):
+        if not path:
+            self.fail("路径为空。")
+            return
+        target = Path(path)
+        if not target.exists():
+            # 书被移走/删掉时，至少把人带到它原本所在的文件夹，而不是干瞪一条报错。
+            if reveal and target.parent.is_dir():
+                try:
+                    os.startfile(str(target.parent))  # noqa: S606
+                except OSError as exc:
+                    self.fail("文件已不在原处，打开所在文件夹也失败：%s" % exc, str(exc))
+                    return
+                self.json({"ok": True, "note": "文件已不在原处，已打开所在文件夹。"})
+                return
+            self.fail("文件或文件夹不存在。", path)
+            return
+        try:
+            if reveal and target.is_file():
+                if not _select_in_explorer(target):
+                    # 兜底：至少把文件所在的文件夹打开，别把人丢到“文档”里。
+                    os.startfile(str(target.parent))  # noqa: S606
+            else:
+                os.startfile(str(target))  # noqa: S606
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1155:
+                self.fail("系统里没有能打开 .%s 文件的程序，建议点「打开位置」找到文件后自己选阅读器。"
+                          % (target.suffix.lstrip(".") or "这种"), str(exc))
+                return
+            self.fail("无法打开：%s" % exc, str(exc))
+            return
+        self.json({"ok": True})
+
+
+def _tk_folder(initial: str) -> str:
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        chosen = filedialog.askdirectory(initialdir=initial or str(Path.home()), title="选择下载文件夹")
+    finally:
+        root.destroy()
+    return chosen or ""
+
+
+def _tk_file() -> str:
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        chosen = filedialog.askopenfilename(
+            title="选择 cookies.txt",
+            filetypes=[("Cookies 文本文件", "*.txt"), ("所有文件", "*.*")],
+        )
+    finally:
+        root.destroy()
+    return chosen or ""
+
+
+def create_server(demo: bool = False, picker=None, port: int = 0) -> tuple[ThreadingHTTPServer, App, int]:
+    app = App(demo=demo, picker=picker)
+    handler = type("BoundHandler", (Handler,), {"app": app})
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    httpd.daemon_threads = True
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, name="api", daemon=True)
+    thread.start()
+
+    # 上一次用的线路可能已经失效：启动时在后台悄悄换一条能用的，不拖慢启动。
+    def _warm() -> None:
+        try:
+            app.autofix_line()
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm, name="lines-autofix", daemon=True).start()
+    return httpd, app, port

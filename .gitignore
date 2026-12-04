@@ -1,0 +1,29 @@
+# ------- 构建与运行产物（体积大、可重建）
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
+
+# ------- 内置内核二进制：用 scripts/fetch_vendor.py 拉取，不放进仓库
+vendor/zlib.exe
+
+# ------- 开发过程产物（本地截图、调试探针、临时下载目录）
+shots/
+.cdp*/
+.probe*/
+.tmp*/
+.uitest/
+.opentest*/
+.tmpdl*/
+书籍/
+
+# ------- 本机配置与项目笔记（可能含个人路径，绝不入库）
+.workbuddy/
+*.log
+
+# ------- 编辑器
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
