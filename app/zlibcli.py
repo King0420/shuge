@@ -284,14 +284,15 @@ class Zlib:
 
     # ---------------------------------------------------------------- commands
     def version(self) -> str:
-        if self._version:
+        # 一次性超时不该被钉成永久的 "unknown"：只有真正解析出结果才缓存。
+        if self._version and self._version != "unknown":
             return self._version
         try:
             _, out, _ = self.run(["version"], timeout=20)
             found = re.search(r"v?\d+\.\d+\.\d+", out)
             self._version = found.group(0) if found else "unknown"
         except ZlibError:
-            self._version = "unknown"
+            return "unknown"
         return self._version
 
     def doctor(self, proxy: str = "") -> list[dict]:

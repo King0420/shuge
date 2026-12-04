@@ -15,6 +15,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import domains as lines
+from . import nativedlg
+from . import sessions
 from . import zlibcli
 from .jobs import DownloadManager
 from .prefs import DEMO_DOWNLOAD_DIR, Prefs
@@ -23,6 +25,9 @@ from .zlibcli import EXTENSIONS, LANGUAGES, ORDERS, Zlib, ZlibError, data_dir, f
 
 APP_NAME = "书阁"
 APP_SUBTITLE = "Z-Library 桌面客户端"
+APP_VERSION = "1.0.1"
+# 微信读书导入支持的上传格式（与内核 weread import 一致）
+IMPORTABLE = {".epub", ".pdf", ".mobi", ".azw3", ".txt"}
 
 
 def _bool(value) -> bool:
@@ -132,14 +137,28 @@ class App:
             except Exception:
                 pass
         try:
+            return nativedlg.pick_folder("选择下载文件夹", initial)
+        except Exception as exc:  # noqa: BLE001
+            _warn_dialog("pick_folder 原生对话框失败：%r" % (exc,))
+        try:
             return _tk_folder(initial)
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            _warn_dialog("pick_folder 兜底失败：%r" % (exc,))
             return ""
 
-    def pick_file(self) -> str:
+    def pick_file(self, kind: str = "cookies") -> str:
+        if kind == "ebook":
+            title, filters = "选择要导入微信读书的书籍", nativedlg.EBOOK_FILTERS
+        else:
+            title, filters = "选择 cookies.txt", nativedlg.COOKIE_FILTERS
         try:
-            return _tk_file()
-        except Exception:
+            return nativedlg.open_file(title, filters)
+        except Exception as exc:  # noqa: BLE001
+            _warn_dialog("pick_file 原生对话框失败：%r" % (exc,))
+        try:
+            return _tk_file(kind)
+        except Exception as exc:  # noqa: BLE001
+            _warn_dialog("pick_file 兜底失败：%r" % (exc,))
             return ""
 
     # ------------------------------------------------------------------- lines
@@ -180,10 +199,21 @@ class App:
 
     def lines_payload(self, items: list[dict] | None = None) -> dict:
         items = self.line_inventory() if items is None else items
-        healthy = sorted((item for item in items if item["status"] == "ok"), key=lambda item: item["ms"])
+        # 可用的排前面（按响应时间），未测过的居中，连不上的沉底：
+        # 打开设置第一眼就能看到该点哪一条，而不用在十几条里找绿色的。
+        def rank(item: dict) -> tuple:
+            status = item["status"]
+            if status == "ok":
+                return (0, item["ms"], item["host"])
+            if status == "unknown":
+                return (1, 0, item["host"])
+            return (2, 0, item["host"])
+
+        ordered = sorted(items, key=rank)
+        healthy = [item for item in ordered if item["status"] == "ok"]
         return {
             "current": self.domain(),
-            "domains": items,
+            "domains": ordered,
             "healthy": len(healthy),
             "best": healthy[0]["domain"] if healthy else "",
         }
@@ -241,14 +271,36 @@ class App:
         self.prefs.update({"discovered_domains": [d for d in stored if d][-40:]})
         return self.lines_payload()
 
+    def _carry_session(self, line: str) -> None:
+        """Move the saved cookies onto the new line so the login form stays shut.
+
+        Mirrors share one backend, so the remix cookies obtained on one line work
+        on the others; only the `domain` field of session.json makes the CLI treat
+        them as foreign. Replaying the cookie pair under the new domain is enough.
+        """
+        if self.demo:
+            return
+        snap = sessions.snapshot(line) or sessions.latest(exclude=line)
+        if not snap:
+            return
+        current = sessions.read_session()
+        if current and current.get("domain") == line and current["cookies"] == snap["cookies"]:
+            return
+        sessions.write_session(line, snap["cookies"])
+        self.profile_cache = None
+
     def select_line(self, domain: str) -> dict:
         line = lines.normalize(domain)
         if not line:
             raise ZlibError("线路地址格式不对，请填完整地址，例如 https://zlib.bz", "", "error")
-        if line != self.domain():
+        previous = self.domain()
+        if line != previous:
+            if previous:
+                sessions.remember(previous)
             self.prefs.update({"domain": line})
             self.profile_cache = None
             self.weread_cache = None
+            self._carry_session(line)
         return self.lines_payload()
 
     def add_line(self, domain: str, proxy: str | None = None) -> dict:
@@ -270,27 +322,43 @@ class App:
         discovered = [d for d in self.prefs.get("discovered_domains") or [] if lines.normalize(d) != line]
         self.prefs.update({"custom_domains": custom, "discovered_domains": discovered})
         if self.domain() == line:
+            sessions.remember(line)
             healthy = sorted(
                 (item for item in self.line_inventory() if item["status"] == "ok"), key=lambda item: item["ms"]
             )
-            self.prefs.update({"domain": healthy[0]["domain"] if healthy else ""})
+            target = healthy[0]["domain"] if healthy else ""
+            self.prefs.update({"domain": target})
             self.profile_cache = None
+            if target:
+                self._carry_session(target)
         return self.lines_payload()
 
     def autofix_line(self) -> None:
-        """If the saved line is dead, silently move to the fastest working one."""
+        """Move away only when the saved line is really unreachable.
+
+        A cold DNS lookup or one dropped probe used to look like a dead mirror:
+        the app jumped to another line at startup and the user was asked to log
+        in again. Now the current line is probed twice, with a longer timeout,
+        and the switch only happens when both attempts fail.
+        """
         if self.demo or not self.prefs.get("onboarded"):
             return
         current = self.domain()
         if not current:
             return
-        result = lines.probe(current, self.proxy(), timeout=5)
-        self._remember_tests([result])
-        if result["ok"]:
+        for attempt in range(2):
+            if attempt:
+                time.sleep(1.5)
+            result = lines.probe(current, self.proxy(), timeout=9)
+            self._remember_tests([result])
+            if result["ok"]:
+                return
+        payload = self.scan_lines()
+        best = payload.get("best") or ""
+        if not best or best == current:
             return
-        best = self.scan_lines().get("best") or ""
-        if best and best != current:
-            self.select_line(best)
+        self.select_line(best)
+        self.prefs.update({"last_autoswitch": {"from": current, "to": best, "at": time.time()}})
 
     def state(self, force: bool = False) -> dict:
         if self.demo and not self.prefs.get("domain"):
@@ -299,7 +367,12 @@ class App:
         logged_in = bool(profile)
         weread = self.weread_account(force=force, logged_in=logged_in)
         return {
-            "app": {"name": APP_NAME, "subtitle": APP_SUBTITLE, "version": self.cli.version()},
+            "app": {
+                "name": APP_NAME,
+                "subtitle": APP_SUBTITLE,
+                "appVersion": APP_VERSION,
+                "version": self.cli.version(),
+            },
             "loggedIn": logged_in,
             "profile": profile or {},
             "weread": weread,
@@ -316,7 +389,7 @@ class App:
 
 class Handler(BaseHTTPRequestHandler):
     app: App
-    server_version = "Shuge/1.0"
+    server_version = "Shuge/1.0.1"
 
     # -------------------------------------------------------------- transport
     def log_message(self, fmt, *args):  # keep the console quiet
@@ -528,6 +601,7 @@ class Handler(BaseHTTPRequestHandler):
             app.cli.login(domain, email, password)
             app.prefs.update({"domain": domain, "onboarded": True})
             app.profile_cache = None
+            sessions.remember(domain)
             self.json({"ok": True, "state": app.state(force=True)})
         elif path == "/api/login-cookies":
             domain = (body.get("domain") or "").strip().rstrip("/")
@@ -538,6 +612,7 @@ class Handler(BaseHTTPRequestHandler):
             app.cli.login_cookies(domain, cookie_path)
             app.prefs.update({"domain": domain, "onboarded": True})
             app.profile_cache = None
+            sessions.remember(domain)
             self.json({"ok": True, "state": app.state(force=True)})
         elif path == "/api/logout":
             app.cli.logout()
@@ -553,6 +628,29 @@ class Handler(BaseHTTPRequestHandler):
             app.weread_login.logout()
             app.weread_cache = None
             self.json({"ok": True})
+        elif path == "/api/weread/import":
+            file_path = (body.get("path") or "").strip().strip('"')
+            if not file_path:
+                self.fail("请先选择一个电子书文件。")
+                return
+            target = Path(file_path)
+            if not target.is_file():
+                self.fail("找不到这个文件，可能已被移动或删除。")
+                return
+            if target.suffix.lower() not in IMPORTABLE:
+                self.fail("微信读书只接受 EPUB、PDF、MOBI、AZW3、TXT 这几种格式。")
+                return
+            if app.demo:
+                self.json({"ok": True, "message": f"演示模式：已跳过导入《{target.stem}》。"})
+                return
+            if not app.weread_account():
+                raise ZlibError("微信读书还没登录，请先点「扫码登录」。", "", "weread")
+            code, out, err = app.cli.run(["weread", "import", str(target), "--json"], timeout=900)
+            if code != 0:
+                raise ZlibError(
+                    zlibcli.humanize(err or out, code), (err or out).strip(), zlibcli.classify(err or out)
+                )
+            self.json({"ok": True, "message": f"已导入《{target.stem}》到微信读书书架。"})
         elif path == "/api/settings":
             patch = body.get("patch") or {}
             clean = {}
@@ -619,7 +717,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/pick-folder":
             self.json({"path": app.pick_folder((body.get("initial") or app.prefs.resolve_download_dir()))})
         elif path == "/api/pick-file":
-            self.json({"path": app.pick_file()})
+            self.json({"path": app.pick_file((body.get("kind") or "cookies").strip())})
         elif path == "/api/open":
             self.open_path(body.get("path") or "", reveal=_bool(body.get("reveal")))
         elif path == "/api/open-url":
@@ -740,21 +838,41 @@ def _tk_folder(initial: str) -> str:
     return chosen or ""
 
 
-def _tk_file() -> str:
+def _tk_file(kind: str = "cookies") -> str:
     import tkinter as tk
     from tkinter import filedialog
+
+    if kind == "ebook":
+        title = "选择要导入微信读书的书籍"
+        types = [
+            ("电子书", "*.epub *.pdf *.mobi *.azw3 *.txt"),
+            ("EPUB", "*.epub"),
+            ("PDF", "*.pdf"),
+            ("所有文件", "*.*"),
+        ]
+    else:
+        title = "选择 cookies.txt"
+        types = [("Cookies 文本文件", "*.txt"), ("所有文件", "*.*")]
 
     root = tk.Tk()
     root.withdraw()
     root.attributes("-topmost", True)
     try:
-        chosen = filedialog.askopenfilename(
-            title="选择 cookies.txt",
-            filetypes=[("Cookies 文本文件", "*.txt"), ("所有文件", "*.*")],
-        )
+        chosen = filedialog.askopenfilename(title=title, filetypes=types)
     finally:
         root.destroy()
     return chosen or ""
+
+
+def _warn_dialog(reason: str) -> None:
+    """选择框打不开时要留下痕迹，否则界面看起来就是“点了没反应”。"""
+    try:
+        base = Path(os.environ.get("APPDATA") or Path.home()) / "Shuge"
+        base.mkdir(parents=True, exist_ok=True)
+        with open(base / "app.log", "a", encoding="utf-8") as fh:
+            fh.write("%s [dialog] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), reason))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def create_server(demo: bool = False, picker=None, port: int = 0) -> tuple[ThreadingHTTPServer, App, int]:

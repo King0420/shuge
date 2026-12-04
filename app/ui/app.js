@@ -131,12 +131,21 @@ async function boot() {
   applyState(state.boot);
   bindChrome();
 
+  // 启动时若因原线路真连不上而自动换过线，明确告诉用户换到哪了、登录还在。
+  const autoswitch = state.boot?.prefs?.last_autoswitch || {};
+  if (autoswitch.to && Date.now() / 1000 - (autoswitch.at || 0) < 600) {
+    toast(`原线路连不上，已自动切到 ${lineHost(autoswitch.to)}，登录状态已沿用。`, "ok");
+  }
+
   const params = new URLSearchParams(location.search);
   const wantsLogin = params.get("login") === "1";
 
   if (!state.boot.loggedIn) {
     openOnboarding();
     if (wantsLogin) goStep(2);
+    // 启动时的自动换线在后台线程里跑，可能刚换完就能登上了。复核一次，
+    // 免得用户对着登录框再输入一遍密码。
+    if (state.boot.prefs?.onboarded) recheckLoginSoon();
     return;
   }
   if (wantsLogin) {
@@ -160,8 +169,33 @@ async function boot() {
   setTimeout(() => prefetchView("popular"), 1500);
 }
 
-function applyPeek(kind) {
-  if (!kind || !state.boot?.demo) return;
+/* 启动时后台在探当前线路，探不通会自动换线并沿用登录态。这里隔几秒复核，
+   一旦已恢复登录就收掉引导层，避免重复要密码。 */
+async function recheckLoginSoon() {
+  for (const delay of [2500, 6000]) {
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    try {
+      const boot = await api("/api/state?refresh=1");
+      if (boot.loggedIn) {
+        applyState(boot);
+        $("#onboarding").hidden = true;
+        renderView();
+        toast("已自动切到可用线路，登录状态沿用，无需重新输入密码。", "ok");
+        return;
+      }
+      const moved = boot.prefs?.domain || "";
+      if (moved && moved !== onboardingDomain) {
+        onboardingDomain = moved;
+        onboardingProxy = boot.prefs?.proxy || "";
+        goStep(2);
+      }
+    } catch (_) {
+      /* 复核失败就维持原样，让用户自己决定 */
+    }
+  }
+}
+
+function applyPeek(kind) {  if (!kind || !state.boot?.demo) return;
   if (kind === "detail") {
     setTimeout(() => { if (state.books.length) openDrawer(state.books[0]); }, 900);
   } else if (kind === "dock") {
@@ -1078,13 +1112,13 @@ async function refreshStateAfterLine() {
     const boot = await api("/api/state?refresh=1");
     applyState(boot);
     if (!boot.loggedIn) {
-      // 登录状态是按线路保存的：换到没登录过的线路，原地补一次登录即可，
-      // 不必重新走选线路流程。
+      // 正常情况下服务端已经把原线路的 cookie 搬到新线路上了，走到这里说明
+      // 那对 cookie 对这条线路不生效（比如换了账号）。只在这时才要求重新登录。
       onboardingDomain = boot.prefs?.domain || state.lines.current;
       onboardingProxy = boot.prefs?.proxy || "";
       $("#onboarding").hidden = false;
       goStep(2);
-      toast("这条线路上还没有登录，请重新登录；切回原来的线路可以恢复。", "err");
+      toast("这条线路上的登录失效了，请重新登录；切回原线路会自动恢复。", "err");
     }
   } catch (_) {
     /* 刷新失败不影响当前操作 */
@@ -1274,6 +1308,7 @@ function renderSettings() {
             <span class="state-pill ${state.boot?.weread ? "is-on" : ""}"><span class="pip"></span>${state.boot?.weread ? esc(state.boot.weread) : "未登录"}</span>
           </span>
           <button class="btn btn-ghost small" id="wereadLogin">${state.boot?.weread ? "重新扫码" : "扫码登录"}</button>
+          ${state.boot?.weread ? `<button class="btn btn-ghost small" id="wereadImport">导入本地书籍</button>` : ""}
           ${state.boot?.weread ? `<button class="btn btn-ghost small" id="wereadLogout">退出</button>` : ""}
         </div>
         <div class="settings-foot">
@@ -1283,7 +1318,7 @@ function renderSettings() {
 
       <section class="section">
         <h3>关于</h3>
-        <p class="sub">书阁是开源命令行工具 zlib 的图形界面版本，内核版本 ${esc(version)}。请遵守所在地区版权法规，仅下载你有权获取的内容。</p>
+        <p class="sub">书阁 ${esc(state.boot?.app?.appVersion || "")}，内核 zlib ${esc(version)}。请遵守所在地区版权法规，仅下载你有权获取的内容。</p>
       </section>
     </div>`;
 
@@ -1307,6 +1342,24 @@ function renderSettings() {
   });
 
   $("#wereadLogin").addEventListener("click", openWeread);
+  const wereadImport = $("#wereadImport");
+  if (wereadImport) {
+    wereadImport.addEventListener("click", async () => {
+      try {
+        const picked = await api("/api/pick-file", { method: "POST", body: { kind: "ebook" } });
+        if (!picked.path) return;
+        wereadImport.disabled = true;
+        wereadImport.textContent = "导入中…";
+        const data = await api("/api/weread/import", { method: "POST", body: { path: picked.path } });
+        toast(data.message || "已导入微信读书。", "ok");
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        wereadImport.disabled = false;
+        wereadImport.textContent = "导入本地书籍";
+      }
+    });
+  }
   const wereadLogout = $("#wereadLogout");
   if (wereadLogout) {
     wereadLogout.addEventListener("click", async () => {

@@ -26,6 +26,8 @@ DEFAULTS = {
     "custom_domains": [],
     "discovered_domains": [],
     "domain_tests": {},
+    # 最近一次「当前线路真挂了才自动换线」的记录，界面上用来解释为什么换了
+    "last_autoswitch": {},
 }
 
 
