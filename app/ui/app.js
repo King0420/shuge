@@ -51,7 +51,9 @@ function stripTags(text) {
 function toast(message, kind = "", sticky = false) {
   const el = document.createElement("div");
   el.className = "toast" + (kind ? " " + kind : "");
-  el.innerHTML = `<span>${esc(message)}</span><button class="x" title="关闭">×</button>`;
+  // 错误提示统一过一遍人话转换，别把「错误码 5」这种东西直接甩给用户。
+  const text = kind === "err" ? friendlyError(message) : message;
+  el.innerHTML = `<span>${esc(text)}</span><button class="x" title="关闭">×</button>`;
   const close = () => el.remove();
   el.querySelector(".x").addEventListener("click", close);
   $("#toasts").appendChild(el);
@@ -215,7 +217,8 @@ function applyState(boot) {
   // account card
   const name = profile.name || profile.email || "未登录";
   $("#accountName").textContent = boot.loggedIn ? name : "未登录";
-  $("#accountMail").textContent = boot.loggedIn ? (profile.email || "已登录") : "点击登录账号";
+  $("#accountMail").textContent = boot.loggedIn ? (profile.email || "已登录") : "点击登录";
+  $("#account").classList.toggle("is-guest", !boot.loggedIn);
   $("#avatar").textContent = boot.loggedIn ? name.slice(0, 1).toUpperCase() : "访";
 
   const allowed = profile.daily_allowed || 0;
@@ -267,6 +270,8 @@ function bindChrome() {
     if (button.dataset.view === state.view && state.view !== "settings") return;
     navigate(button.dataset.view);
   });
+
+  // 左下角账号块：没登录时整块可点，点了直接进登录步骤。
 
   // 悬停即预热：真的点下去时通常已经拿到数据
   $("#nav").addEventListener("mouseover", (event) => {
@@ -348,7 +353,7 @@ function bindChrome() {
   });
 
   $("#account").addEventListener("click", () => {
-    if (!state.boot.loggedIn) { openOnboarding(); return; }
+    if (!state.boot.loggedIn) { openOnboarding(true); return; }
     state.view = "settings";
     $$("#nav .nav-item").forEach((item) => item.classList.toggle("is-active", item.dataset.view === "settings"));
     renderView();
@@ -538,8 +543,14 @@ async function load(forceProfile = false) {
       state.books = [];
       $("#pager").hidden = true;
       $("#headExtra").textContent = "";
-      body.innerHTML = errorState(err);
-      if (err.kind === "auth") openOnboarding(true);
+      if (!state.boot?.loggedIn) {
+        // 没登录时内核只会甩一句「操作失败（错误码 5）」，这不是故障，别拿它吓人。
+        body.innerHTML = guestState();
+        bindGuestState();
+      } else {
+        body.innerHTML = errorState(err);
+        if (err.kind === "auth") openOnboarding(true, "登录状态已失效，请重新登录。");
+      }
     }
   } finally {
     if (token === reqToken) state.loading = false;
@@ -550,6 +561,33 @@ function refreshProfile() {
   api("/api/state?refresh=1").then((boot) => applyState(boot)).catch(() => {});
 }
 
+function friendlyError(message) {
+  const text = String(message || "").trim();
+  if (!text) return "请稍后重试。";
+  // 内核爱把底层返回码直接抛上来，例如「操作失败（错误码 5）」，普通人看不懂。
+  const code = text.match(/错误码\s*(-?\d+)/);
+  if (code) {
+    return `线路没有正常响应（代码 ${code[1]}），换一条线路或稍后再试。`;
+  }
+  return text;
+}
+
+function guestState() {
+  const labels = { favorites: "我的收藏", recommended: "为你推荐", popular: "热门榜单", history: "下载历史" };
+  const here = labels[state.view] || "这些内容";
+  return `<div class="empty">
+      <div class="art"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.6"/><path d="M4.5 20c0-3.4 3.4-5.6 7.5-5.6s7.5 2.2 7.5 5.6"/></svg></div>
+      <h3>登录后就能看到${esc(here)}</h3>
+      <p>账号只保存在这台电脑上，登录一次，换线路也不用重新输密码。</p>
+      <button class="btn btn-primary" id="guestLogin">去登录</button>
+    </div>`;
+}
+
+function bindGuestState() {
+  const btn = $("#guestLogin");
+  if (btn) btn.addEventListener("click", () => openOnboarding(true));
+}
+
 function errorState(err) {
   const retry = `<button class="btn btn-ghost" id="retryBtn">重试</button>`;
   let detail = err.detail ? `<details style="max-width:520px;text-align:left"><summary style="cursor:pointer;font-size:11.5px">技术细节</summary><pre style="white-space:pre-wrap;font-size:11px;color:#8a8378">${esc(err.detail.slice(0, 500))}</pre></details>` : "";
@@ -557,7 +595,7 @@ function errorState(err) {
   return `<div class="empty">
       <div class="art"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><path d="M12 16.5v.01"/></svg></div>
       <h3>没能取到数据</h3>
-      <p>${esc(err.message)}</p>${detail}${retry}
+      <p>${esc(friendlyError(err.message))}</p>${detail}${retry}
     </div>`;
 }
 
@@ -1126,14 +1164,16 @@ async function refreshStateAfterLine() {
 }
 
 /* -------------------------------------------------------------- onboarding */
-function openOnboarding(relogin = false) {
+function openOnboarding(wantsLogin = false, message = "") {
   $("#onboarding").hidden = false;
   onboardingDomain = state.lines.current || state.boot?.prefs?.domain || "";
   onboardingProxy = state.boot?.prefs?.proxy || "";
-  goStep(1);
+  const canLogin = !!(state.lines.current || onboardingDomain);
+  // 线路已经选定就直接停在登录这一步；还没线路才从第 1 步开始。
+  goStep(wantsLogin && canLogin ? 2 : 1);
   loadLines();
   scanLines("onboarding", { quiet: true });
-  if (relogin) toast("登录状态已失效，请重新登录。", "err");
+  if (message) toast(message, "err");
 }
 
 function goStep(step) {

@@ -25,7 +25,7 @@ from .zlibcli import EXTENSIONS, LANGUAGES, ORDERS, Zlib, ZlibError, data_dir, f
 
 APP_NAME = "书阁"
 APP_SUBTITLE = "Z-Library 桌面客户端"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 # 微信读书导入支持的上传格式（与内核 weread import 一致）
 IMPORTABLE = {".epub", ".pdf", ".mobi", ".azw3", ".txt"}
 
@@ -389,7 +389,7 @@ class App:
 
 class Handler(BaseHTTPRequestHandler):
     app: App
-    server_version = "Shuge/1.0.1"
+    server_version = "Shuge/1.0.2"
 
     # -------------------------------------------------------------- transport
     def log_message(self, fmt, *args):  # keep the console quiet
