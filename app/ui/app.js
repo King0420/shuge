@@ -110,16 +110,67 @@ function placeholderCover(book, extraClass = "") {
     </div>`;
 }
 
+function coverImage(url) {
+  return `<img src="${esc(url)}" alt="" loading="lazy"
+           onload="this.style.opacity=1" style="opacity:0;transition:opacity .3s;position:absolute;inset:0"
+           onerror="this.remove()" />`;
+}
+
 function coverBlock(book, cls = "cover", extra = "") {
   const url = coverUrl(book);
-  const image = url
-    ? `<img src="${esc(url)}" alt="" loading="lazy"
-           onload="this.style.opacity=1" style="opacity:0;transition:opacity .3s;position:absolute;inset:0"
-           onerror="this.remove()" />`
+  const image = url ? coverImage(url) : "";
+  // 历史记录一开始没有封面（内核不返回），先占位并标记，等后台补到再替换。
+  const tracking = !url && book && book.id && String(book.id).includes(":")
+    ? ` data-cover-id="${esc(book.id)}" data-cover-state="pending"`
     : "";
-  return `<div class="${cls}">
+  return `<div class="${cls}"${tracking}>
       ${placeholderCover(book)}${image}${extra}
     </div>`;
+}
+
+let coverTimer = 0;
+let coverTries = 0;
+
+function pendingCoverIds() {
+  return [...document.querySelectorAll("#viewBody .cover[data-cover-state=pending]")]
+    .map((el) => el.dataset.coverId)
+    .filter(Boolean);
+}
+
+function applyCoverTo(el, url) {
+  if (!el || el.dataset.coverState !== "pending") return;
+  el.dataset.coverState = "loading";
+  const img = document.createElement("img");
+  img.alt = "";
+  img.loading = "lazy";
+  img.style.cssText = "opacity:0;transition:opacity .3s;position:absolute;inset:0";
+  img.onload = () => {
+    img.style.opacity = 1;
+    el.dataset.coverState = "done";
+  };
+  img.onerror = () => {
+    img.remove();
+    el.dataset.coverState = "pending";
+  };
+  img.src = url;
+  el.appendChild(img);
+}
+
+async function hydrateCovers() {
+  clearTimeout(coverTimer);
+  const ids = pendingCoverIds();
+  if (!ids.length) { coverTries = 0; return; }
+  try {
+    const data = await api("/api/covers?ids=" + encodeURIComponent(ids.join(",")));
+    Object.entries(data.covers || {}).forEach(([id, cover]) => {
+      const el = document.querySelector(`#viewBody .cover[data-cover-id="${id.replace(/["\\]/g, "")}"]`);
+      if (el) applyCoverTo(el, coverUrl({ cover, id }));
+    });
+  } catch (_) {
+    /* 补封面失败不影响浏览，下次进页面再试 */
+  }
+  coverTries += 1;
+  if (pendingCoverIds().length && coverTries < 180) coverTimer = setTimeout(hydrateCovers, 1400);
 }
 
 /* --------------------------------------------------------------- boot / shell */
@@ -627,6 +678,8 @@ function renderBooks() {
   }).join("");
 
   body.innerHTML = `<div class="grid">${cards}</div>`;
+  coverTries = 0;
+  hydrateCovers();
   $("#headExtra").textContent = state.books.length ? `本页 ${state.books.length} 本` : "";
 
   $$(".card[data-index]").forEach((card) => {

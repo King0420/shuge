@@ -6,6 +6,8 @@ import hashlib
 import json
 import mimetypes
 import os
+import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -14,24 +16,42 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from . import covers
 from . import domains as lines
+from . import downloader
 from . import nativedlg
 from . import sessions
 from . import zlibcli
 from .jobs import DownloadManager
 from .prefs import DEMO_DOWNLOAD_DIR, Prefs
 from .weread import WeReadLogin
-from .zlibcli import EXTENSIONS, LANGUAGES, ORDERS, Zlib, ZlibError, data_dir, find_cli
+from .zlibcli import (
+    CREATE_NO_WINDOW,
+    EXTENSIONS,
+    LANGUAGES,
+    ORDERS,
+    Zlib,
+    ZlibError,
+    data_dir,
+    find_cli,
+)
 
 APP_NAME = "书阁"
 APP_SUBTITLE = "Z-Library 桌面客户端"
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 # 微信读书导入支持的上传格式（与内核 weread import 一致）
 IMPORTABLE = {".epub", ".pdf", ".mobi", ".azw3", ".txt"}
 
 
 def _bool(value) -> bool:
     return str(value).lower() in ("1", "true", "yes", "on")
+
+
+def _cover_command() -> list[str]:
+    """补封面子进程的启动命令：打包后是自己，源码模式是同目录的 main.py。"""
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--covers-worker"]
+    return [sys.executable, str(zlibcli.app_root() / "main.py"), "--covers-worker"]
 
 
 def _select_in_explorer(target: Path) -> bool:
@@ -90,6 +110,8 @@ class App:
         self.cli = Zlib()
         self.cover_dir = data_dir() / "covers"
         self.cover_dir.mkdir(parents=True, exist_ok=True)
+        self.cover_cache = covers.Cache(data_dir() / "covers.json")
+        self._cover_proc: subprocess.Popen | None = None
         self.profile_cache: tuple[float, dict] | None = None
         self.weread_cache: tuple[float, str] | None = None
         self.weread_login = WeReadLogin(self.cli)
@@ -104,6 +126,66 @@ class App:
 
     def proxy(self) -> str:
         return self.prefs.get("proxy", "") or ""
+
+    def prepare_covers(self, books: list[dict]) -> None:
+        """历史记录没有封面字段：先贴缓存里的，缺的交给后台线程慢慢补。
+
+        详情接口一次要两秒左右，一页 50 本，绝不能卡在请求里等。
+        """
+        if self.demo or not books:
+            return
+        pending: list[str] = []
+        for book in books:
+            if book.get("cover"):
+                continue
+            book_id = book.get("id") or ""
+            if not covers.split_id(book_id)[0]:
+                continue
+            cached = self.cover_cache.get(book_id)
+            if cached:
+                book["cover"] = cached
+            elif not self.cover_cache.ignored(book_id):
+                pending.append(book_id)
+        if pending:
+            self.prefetch_covers(pending)
+
+    def cached_covers(self, book_ids: list[str]) -> dict[str, str]:
+        found: dict[str, str] = {}
+        for book_id in book_ids:
+            cover = self.cover_cache.get(book_id)
+            if cover:
+                found[book_id] = cover
+        return found
+
+    def prefetch_covers(self, book_ids: list[str]) -> None:
+        """补封面交给独立进程：主程序不参与批量联网，避免把内核拖坏。
+
+        实测在主进程里并发拉几十张封面之后，内核会突然"瞬间退出、无输出"
+        （错误码 5），连搜索、翻页都跟着失灵；放到子进程里就互不影响。
+        """
+        if self.demo:
+            return
+        todo = [
+            book_id for book_id in dict.fromkeys(book_ids)
+            if covers.split_id(book_id)[0]
+            and not self.cover_cache.get(book_id)
+            and not self.cover_cache.ignored(book_id)
+        ]
+        if not todo:
+            return
+        covers.enqueue(data_dir(), self.domain(), self.proxy(), todo)
+        if self._cover_proc and self._cover_proc.poll() is None:
+            return  # 上一批还在跑，它会顺带处理新排进来的
+        try:
+            self._cover_proc = subprocess.Popen(
+                _cover_command(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except OSError:
+            self._cover_proc = None
 
     def profile(self, force: bool = False) -> dict | None:
         if self.demo:
@@ -389,7 +471,7 @@ class App:
 
 class Handler(BaseHTTPRequestHandler):
     app: App
-    server_version = "Shuge/1.0.2"
+    server_version = "Shuge/1.0.3"
 
     # -------------------------------------------------------------- transport
     def log_message(self, fmt, *args):  # keep the console quiet
@@ -503,7 +585,9 @@ class Handler(BaseHTTPRequestHandler):
             if kind == "favorites":
                 self.json(app.cli.favorites(page, app.domain(), app.proxy()))
             elif kind == "history":
-                self.json(app.cli.history(page, app.domain(), app.proxy()))
+                payload = app.cli.history(page, app.domain(), app.proxy())
+                app.prepare_covers(payload.get("books") or [])
+                self.json(payload)
             elif kind == "recommended":
                 self.json(app.cli.recommended(app.domain(), app.proxy()))
             elif kind == "popular":
@@ -546,6 +630,9 @@ class Handler(BaseHTTPRequestHandler):
             self.json(app.lines_payload())
         elif path == "/api/cover":
             self.serve_cover(one("u"), one("ref"))
+        elif path == "/api/covers":
+            ids = [item for item in (one("ids") or "").split(",") if item][:80]
+            self.json({"covers": app.cached_covers(ids)})
         else:
             self.fail("接口不存在。", path, status=404)
 

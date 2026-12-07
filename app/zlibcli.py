@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
@@ -94,6 +95,24 @@ def _decode(raw: bytes) -> str:
         except UnicodeDecodeError:
             continue
     return raw.decode("utf-8", "replace")
+
+
+def _log_failure(exe: Path, args: list[str], proc, started: float, attempt: int) -> None:
+    """内核非零退出时留一行现场：排查"错误码 5"这类无输出退出用。"""
+    try:
+        path = data_dir() / "kernel.log"
+        if path.is_file() and path.stat().st_size > 262144:
+            path.write_text("", encoding="utf-8")
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        line = (
+            f"{stamp} rc={proc.returncode} {time.time() - started:.2f}s try={attempt} "
+            f"exe={exe} exists={exe.is_file()} args={' '.join(args)[:200]} "
+            f"stdout={_decode(proc.stdout)[:120]!r} stderr={_decode(proc.stderr)[:300]!r}\n"
+        )
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(line)
+    except Exception:  # noqa: BLE001 - 日志失败不影响主流程
+        pass
 
 
 AUTH_HINTS = (
@@ -221,20 +240,31 @@ class Zlib:
         extra_env: dict | None = None,
     ) -> tuple[int, str, str]:
         cmd = [str(self.exe), *args]
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                stdin=subprocess.DEVNULL,
-                timeout=timeout,
-                env=self.env(domain, proxy, extra_env),
-                creationflags=CREATE_NO_WINDOW,
-            )
-        except subprocess.TimeoutExpired:
-            raise ZlibError("操作超时，请检查网络后重试。", "timeout: " + " ".join(args), "network")
-        except OSError as exc:
-            raise ZlibError("无法启动内置组件。", str(exc))
-        return proc.returncode, _decode(proc.stdout), _decode(proc.stderr)
+        attempt = 0
+        started = time.time()
+        while True:
+            attempt += 1
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=timeout,
+                    env=self.env(domain, proxy, extra_env),
+                    creationflags=CREATE_NO_WINDOW,
+                )
+            except subprocess.TimeoutExpired:
+                raise ZlibError("操作超时，请检查网络后重试。", "timeout: " + " ".join(args), "network")
+            except OSError as exc:
+                raise ZlibError("无法启动内置组件。", str(exc))
+            # 内核偶尔会"瞬间退出 + 无任何输出"（错误码 5，耗时接近 0）：
+            # 属于启动失败而非真正的业务错误，隔一会儿重试两三次基本就过了。
+            if proc.returncode == 5 and not proc.stderr.strip() and attempt < 3:
+                time.sleep(0.3 * attempt)
+                continue
+            if proc.returncode != 0:
+                _log_failure(self.exe, args, proc, started, attempt)
+            return proc.returncode, _decode(proc.stdout), _decode(proc.stderr)
 
     def popen(self, args: list[str], *, domain: str = "", proxy: str = "") -> subprocess.Popen:
         cmd = [str(self.exe), *args]

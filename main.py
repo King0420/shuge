@@ -176,6 +176,18 @@ TITLE = "书阁 · Z-Library 桌面客户端"
 
 
 def main() -> int:
+    # 隐藏入口：补封面用的子进程。必须在 argparse / webview 之前处理，
+    # 这样打包后同一个 exe 被自己拉起来时只跑这一件事就退出。
+    if "--covers-worker" in sys.argv:
+        from app import covers
+        from app.zlibcli import data_dir
+
+        try:
+            covers.run_worker(data_dir())
+        except Exception:  # noqa: BLE001 - 子进程失败不应弹窗或留日志噪音
+            return 1
+        return 0
+
     _redirect_streams()
     parser = argparse.ArgumentParser(description="书阁 · Z-Library 桌面客户端")
     parser.add_argument("--demo", action="store_true", help="用示例数据预览界面（不联网、不登录）")
