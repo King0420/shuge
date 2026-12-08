@@ -31,7 +31,8 @@
 相比内核「先挨个探测镜像再开始下、每 10% 才报一次」的做法，开头没有十几秒的空等，进度也不会一跳一跳。
 连接中途断了会自动重连一次，仍然不行就退回内核下载，不会卡在那里不动。
 
-<img width="1459" height="859" alt="image" src="https://github.com/user-attachments/assets/6c5e38aa-967d-4214-97df-1edcf27946ef" />
+<img width="1459" height="859" alt="image" src="https://github.com/user-attachments/assets/d0505914-13b5-40a9-aecd-d0ae34b812c7" />
+
 
 
 ## 线路（域名）
