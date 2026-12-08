@@ -33,13 +33,13 @@ _PLACEHOLDER = "/img/cover-not-exists.png"
 
 
 def _opener(proxy: str = ""):
-    handlers = []
     proxy = (proxy or "").strip()
     if proxy:
-        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    else:
-        handlers.append(urllib.request.ProxyHandler({}))
-    return urllib.request.build_opener(*handlers)
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+        )
+    # 没填代理就跟着系统走，别把系统代理（公司网络/代理软件）绕过去
+    return urllib.request.build_opener()
 
 
 def _cookie_header(session: dict) -> str:
@@ -169,6 +169,7 @@ def run_worker(base: Path) -> int:
     累计几十次之后内核会突然起不来（瞬间退出、无输出），把搜索和历史一起拖坏。
     """
     from . import downloader  # 延迟导入，避免模块级循环依赖
+    from . import coverstore
 
     job = _drain(base)
     if not job:
@@ -176,6 +177,7 @@ def run_worker(base: Path) -> int:
     ids = [item for item in job.get("ids") or [] if split_id(item)[0]]
     if not ids:
         return 0
+    store = coverstore.Store(base / "covers")
     try:
         session = downloader.load_session()
     except Exception:  # noqa: BLE001 - 没登录就没什么可补的
@@ -188,6 +190,17 @@ def run_worker(base: Path) -> int:
         if not chunk:
             continue
         found = resolve(session, domain, chunk, proxy, workers=6, deadline=45)
+        if found:
+            # 先把快的图落盘再公布地址：界面拿到地址时本地常已经有图，
+            # 不会出现"地址有了、图还在从 CDN 路上"的白块。
+            # 只等 8 秒，慢图不拖累整页，交给页面按需再取。
+            coverstore.warm(
+                store,
+                {f"id:{book_id}": cover for book_id, cover in found.items()},
+                referer=domain,
+                proxy=proxy,
+                deadline=8,
+            )
         cache.put(found, [item for item in chunk if item not in found])
     return 0
 

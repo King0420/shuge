@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import covers
+from . import coverstore
 from . import domains as lines
 from . import downloader
 from . import nativedlg
@@ -38,9 +39,14 @@ from .zlibcli import (
 
 APP_NAME = "书阁"
 APP_SUBTITLE = "Z-Library 桌面客户端"
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 # 微信读书导入支持的上传格式（与内核 weread import 一致）
 IMPORTABLE = {".epub", ".pdf", ".mobi", ".azw3", ".txt"}
+# 缓存下来的账号资料字段（给"线路抖动时不弹登录框"用）
+_PROFILE_KEEP = (
+    "id", "name", "email", "premium", "confirmed",
+    "daily_amount", "daily_allowed", "daily_remaining",
+)
 
 
 def _bool(value) -> bool:
@@ -111,6 +117,7 @@ class App:
         self.cover_dir = data_dir() / "covers"
         self.cover_dir.mkdir(parents=True, exist_ok=True)
         self.cover_cache = covers.Cache(data_dir() / "covers.json")
+        self.cover_store = coverstore.Store(self.cover_dir)
         self._cover_proc: subprocess.Popen | None = None
         self.profile_cache: tuple[float, dict] | None = None
         self.weread_cache: tuple[float, str] | None = None
@@ -199,7 +206,22 @@ class App:
         except ZlibError:
             return None
         self.profile_cache = (time.time(), profile)
+        if profile:
+            # 记一份最近的资料：内核一时答不上来时，界面还能显示账号名，
+            # 不至于因为一次抖动就弹出"请登录"。
+            keep = {key: profile.get(key) for key in _PROFILE_KEEP if key in profile}
+            if keep:
+                self.prefs.update({"last_profile": keep})
         return profile
+
+    def stored_login(self) -> bool:
+        """本机还留着内核的登录 cookie 吗？（不联网，只读文件）"""
+        try:
+            raw = json.loads(downloader.session_path().read_text("utf-8"))
+            cookies = raw.get("cookies") if isinstance(raw, dict) else None
+            return bool(isinstance(cookies, dict) and cookies.get("remix_userid"))
+        except (OSError, ValueError):
+            return False
 
     def weread_account(self, force: bool = False, logged_in: bool = True) -> str:
         if self.demo:
@@ -447,6 +469,11 @@ class App:
             self.prefs.update({"domain": "https://z-lib.gd"})
         profile = self.profile(force=force)
         logged_in = bool(profile)
+        if not logged_in and self.stored_login():
+            # 本机确实存着登录凭据，只是这次没问到资料（线路抖动/内核瞬时退出）。
+            # 先当作已登录，别让用户对着登录框再输一遍密码。
+            profile = self.prefs.get("last_profile") or {}
+            logged_in = True
         weread = self.weread_account(force=force, logged_in=logged_in)
         return {
             "app": {
@@ -471,17 +498,20 @@ class App:
 
 class Handler(BaseHTTPRequestHandler):
     app: App
-    server_version = "Shuge/1.0.3"
+    server_version = "Shuge/1.0.4"
+    # keep-alive：一页 30 张封面，HTTP/1.0 每张都要新开一次连接，
+    # 光握手就够慢的；这里统一用 1.1（每个响应都带 Content-Length）。
+    protocol_version = "HTTP/1.1"
 
     # -------------------------------------------------------------- transport
     def log_message(self, fmt, *args):  # keep the console quiet
         pass
 
-    def _send(self, status: int, body: bytes, content_type: str, extra: dict | None = None):
+    def _send(self, status: int, body: bytes, content_type: str, extra: dict | None = None, cache: str = ""):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache or "no-store")
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()
@@ -629,7 +659,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.json(app.lines_payload())
         elif path == "/api/cover":
-            self.serve_cover(one("u"), one("ref"))
+            self.serve_cover(one("u"), one("ref") or one("id"))
         elif path == "/api/covers":
             ids = [item for item in (one("ids") or "").split(",") if item][:80]
             self.json({"covers": app.cached_covers(ids)})
@@ -705,6 +735,7 @@ class Handler(BaseHTTPRequestHandler):
             app.cli.logout()
             app.profile_cache = None
             app.weread_cache = None
+            app.prefs.update({"last_profile": {}})
             self.json({"ok": True})
         elif path == "/api/weread/login":
             self.json(app.weread_login.restart() if body.get("restart") else app.weread_login.start())
@@ -844,37 +875,30 @@ class Handler(BaseHTTPRequestHandler):
         if not url.startswith(("http://", "https://")):
             self._send(404, b"", "text/plain")
             return
-        digest = hashlib.sha1(url.encode("utf-8")).hexdigest()
-        cached = list(self.app.cover_dir.glob(digest + ".*"))
-        if cached:
-            data = cached[0].read_bytes()
-            self._send(200, data, mimetypes.guess_type(cached[0].name)[0] or "image/jpeg")
-            return
-        try:
-            request = urllib.request.Request(
-                url,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/126.0 Safari/537.36",
-                    "Referer": (self.app.domain() or "https://z-lib.io") + "/",
-                    "Accept": "image/avif,image/webp,image/jpeg,image/png,*/*",
-                },
-            )
-            with urllib.request.urlopen(request, timeout=20) as response:
-                data = response.read(4 * 1024 * 1024)
-                ctype = response.headers.get("Content-Type", "image/jpeg").split(";")[0]
-        except Exception:
+        # 按书籍 id 缓存：同一本书换了镜像域名也还是同一张图，不该重下。
+        key = f"id:{ref}" if ref and ":" in ref else f"url:{url}"
+        got = self.app.cover_store.read(
+            key, url, referer=self.app.domain(), proxy=self.app.proxy()
+        )
+        if not got:
             self._send(404, b"", "text/plain")
             return
-        if not data or len(data) < 512:
-            self._send(404, b"", "text/plain")
+        data, ctype = got
+        etag = '"%s"' % hashlib.sha1(data).hexdigest()
+        if self.headers.get("If-None-Match") == etag:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "public, max-age=604800, immutable")
+            self.end_headers()
             return
-        ext = {"image/png": ".png", "image/webp": ".webp", "image/gif": ".gif"}.get(ctype, ".jpg")
-        try:
-            (self.app.cover_dir / (digest + ext)).write_bytes(data)
-        except OSError:
-            pass
-        self._send(200, data, ctype)
+        self._send(
+            200,
+            data,
+            ctype,
+            extra={"ETag": etag},
+            # 封面内容是固定的，交给 WebView 自己缓存，来回翻页不再走本地服务
+            cache="public, max-age=604800, immutable",
+        )
 
     # ------------------------------------------------------------------ actions
     def open_path(self, path: str, reveal: bool = False):

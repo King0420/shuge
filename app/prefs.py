@@ -28,6 +28,8 @@ DEFAULTS = {
     "domain_tests": {},
     # 最近一次「当前线路真挂了才自动换线」的记录，界面上用来解释为什么换了
     "last_autoswitch": {},
+    # 上次成功取到的账号资料（不含密码/cookie），线路抖动时先用它撑住界面
+    "last_profile": {},
 }
 
 
