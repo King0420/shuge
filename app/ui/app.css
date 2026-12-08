@@ -662,7 +662,8 @@ input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px;
 }
 .line-badge {
   margin-left: auto; flex: 0 0 auto;
-  max-width: 148px;
+  /* 失败原因常常带状态码（如「对方服务器出错（HTTP 517）」），留窄了会被截成省略号 */
+  max-width: 188px;
   padding: 2px 7px;
   border-radius: 999px;
   background: var(--paper-2); color: var(--sub);
