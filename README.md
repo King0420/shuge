@@ -3,7 +3,7 @@
 把命令行工具 [heartleo/zlib](https://github.com/heartleo/zlib) 变成了一个普通人也敢点的 Windows 图形软件：
 不用记命令、不用开终端，搜索、看简介、选目录、下载，全在窗口里完成。
 
-<img width="1459" height="859" alt="image" src="https://github.com/user-attachments/assets/8ad66ab5-9aac-4e86-87ed-e825423ba753" />
+![搜索列表](docs/img/01-search.png)
 
 
 ## 下载即用
@@ -35,7 +35,8 @@
 相比内核「先挨个探测镜像再开始下、每 10% 才报一次」的做法，开头没有十几秒的空等，进度也不会一跳一跳。
 连接中途断了会自动重连一次，仍然不行就退回内核下载，不会卡在那里不动。
 
-<img width="1459" height="859" alt="image" src="https://github.com/user-attachments/assets/d0505914-13b5-40a9-aecd-d0ae34b812c7" />
+![书籍详情](docs/img/02-detail.png)
+![下载队列](docs/img/03-queue.png)
 
 
 
