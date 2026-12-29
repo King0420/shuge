@@ -8,6 +8,11 @@ __pycache__/
 # ------- 内置内核二进制：用 scripts/fetch_vendor.py 拉取，不放进仓库
 vendor/zlib.exe
 
+# ------- Android：交叉编译出的内核与打包中间产物、签名私钥，都不入库
+android/prebuilt/*.so
+android/build/
+android/*.keystore
+
 # ------- 开发过程产物（本地截图、调试探针、临时下载目录）
 shots/
 .cdp*/
@@ -27,3 +32,6 @@ shots/
 .idea/
 .DS_Store
 Thumbs.db
+
+# ------- WorkBuddy 预览元数据
+*.miora

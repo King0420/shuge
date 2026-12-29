@@ -89,6 +89,7 @@ def main() -> int:
     parser.add_argument("--after", type=int, default=2500, help="每个脚本执行后等待毫秒")
     parser.add_argument("--width", type=int, default=1240)
     parser.add_argument("--height", type=int, default=840)
+    parser.add_argument("--dark", action="store_true", help="模拟系统深色模式")
     args = parser.parse_args()
 
     port = free_port()
@@ -112,6 +113,9 @@ def main() -> int:
         session = Session(port)
         session.send("Emulation.setDeviceMetricsOverride", width=args.width, height=args.height,
                      deviceScaleFactor=1, mobile=False)
+        if args.dark:
+            session.send("Emulation.setEmulatedMedia",
+                         features=[{"name": "prefers-color-scheme", "value": "dark"}])
         session.goto(args.url)
         time.sleep(args.wait / 1000)
         for script in args.js:

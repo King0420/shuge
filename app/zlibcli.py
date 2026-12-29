@@ -150,6 +150,40 @@ def classify(stderr: str) -> str:
     return "error"
 
 
+# 微信读书的拒绝理由：内核把服务端的「errCode + 原始文案」原样透传，这里翻成人话。
+WEREAD_CODES = {
+    "-2003": "不认这类设备导入本地书籍（服务端限制）",
+    "-2041": "要求先在官方 App 里验证，自动导入走不通",
+    "-2999": "导入次数用完了（没有会员时最多保留 200 本）",
+    "-2014": "请求太频繁，过一会儿再试",
+}
+
+
+def weread_hint(text: str) -> str:
+    """把「发送/导入到微信读书」的失败说成人话，认不出来的保留服务端那句中文。"""
+    raw = (text or "").strip()
+    low = raw.lower()
+    for code, hint in WEREAD_CODES.items():
+        if f"errcode {code}" in low:
+            return hint
+    if "not logged in" in low or "no weread" in low:
+        return "还没有登录微信读书，请先在「设置 → 账号」里扫码登录。"
+    if "expired" in low or "revoked" in low:
+        return "微信读书的登录已失效，重新扫码登录一次。"
+    if "does not accept this file type" in low:
+        return "微信读书不接受这个文件格式。"
+    if "too large" in low:
+        return "文件超过了微信读书的导入大小上限。"
+    if "could not read the file" in low:
+        return "微信读书解析不了这个文件，确认它能正常打开，或转成 EPUB。"
+    if "verification" in low:
+        return "微信读书要求人工验证，只能改用官方 App 导入。"
+    match = re.search(r"errCode (-?\d+)\)?\s*:\s*(.+)$", raw, re.S)
+    if match:
+        return f"微信读书没有接受这次导入（{match.group(1)}）：{match.group(2).strip()[:120]}"
+    return raw[:160] if raw else "微信读书导入失败。"
+
+
 def humanize(stderr: str, code: int | None = None) -> str:
     """Turn the CLI's English diagnostics into something a reader can act on."""
     low = stderr.lower()

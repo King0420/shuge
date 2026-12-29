@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import mimetypes
@@ -39,7 +40,7 @@ from .zlibcli import (
 
 APP_NAME = "书阁"
 APP_SUBTITLE = "Z-Library 桌面客户端"
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 # 微信读书导入支持的上传格式（与内核 weread import 一致）
 IMPORTABLE = {".epub", ".pdf", ".mobi", ".azw3", ".txt"}
 # 缓存下来的账号资料字段（给"线路抖动时不弹登录框"用）
@@ -498,7 +499,7 @@ class App:
 
 class Handler(BaseHTTPRequestHandler):
     app: App
-    server_version = "Shuge/1.0.4"
+    server_version = "Shuge/1.0.5"
     # keep-alive：一页 30 张封面，HTTP/1.0 每张都要新开一次连接，
     # 光握手就够慢的；这里统一用 1.1（每个响应都带 Content-Length）。
     protocol_version = "HTTP/1.1"
@@ -660,6 +661,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json(app.lines_payload())
         elif path == "/api/cover":
             self.serve_cover(one("u"), one("ref") or one("id"))
+        elif path == "/api/cover-b64":
+            self.serve_cover_b64(one("u"), one("ref") or one("id"))
         elif path == "/api/covers":
             ids = [item for item in (one("ids") or "").split(",") if item][:80]
             self.json({"covers": app.cached_covers(ids)})
@@ -899,6 +902,23 @@ class Handler(BaseHTTPRequestHandler):
             # 封面内容是固定的，交给 WebView 自己缓存，来回翻页不再走本地服务
             cache="public, max-age=604800, immutable",
         )
+
+    def serve_cover_b64(self, url: str, ref: str):
+        """手机端兜底：WebView 没拦住 file:///api/cover 时，改由 JS 取回字节画成 data URI。"""
+        data = b""
+        try:
+            if url and url.startswith("/"):
+                url = (self.app.domain() or "").rstrip("/") + url
+            if url.startswith(("http://", "https://")):
+                key = f"id:{ref}" if ref and ":" in ref else f"url:{url}"
+                got = self.app.cover_store.read(
+                    key, url, referer=self.app.domain(), proxy=self.app.proxy()
+                )
+                if got:
+                    data = got[0]
+        except Exception:
+            traceback.print_exc()
+        self.json({"data": base64.b64encode(data).decode("ascii") if data else ""})
 
     # ------------------------------------------------------------------ actions
     def open_path(self, path: str, reveal: bool = False):

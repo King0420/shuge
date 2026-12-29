@@ -283,7 +283,7 @@ class DownloadManager:
         except ZlibError as exc:
             return False, exc.message
         if code != 0:
-            return False, zlibcli.humanize(err or out, code)
+            return False, zlibcli.weread_hint(err or out)
         return True, ""
 
     # --------------------------------------------------------------------- cli
@@ -354,13 +354,23 @@ class DownloadManager:
                 except json.JSONDecodeError:
                     payload = None
 
-        if code != 0 or not payload:
+        # 内核把「发送到微信读书失败」也算成非零退出，可书其实已经下好了：
+        # 只要结果里有真实文件就先把文件留住，不能连下载成果一起删掉。
+        salvaged = Path(payload.get("path") or "") if isinstance(payload, dict) else None
+        if salvaged is not None and not salvaged.is_file():
+            salvaged = None
+
+        if salvaged is None:
             err_text = "\n".join(stderr_tail)
+            text = err_text or raw_out
             job.status = "failed"
-            job.error = zlibcli.humanize(err_text or raw_out, code)
-            job.detail = clean_text(err_text or raw_out)[-1200:].strip()
+            if "weread" in text.lower():
+                job.error = "微信读书拒绝了导入，文件也没能留下：" + zlibcli.weread_hint(text)
+            else:
+                job.error = zlibcli.humanize(text, code)
+            job.detail = clean_text(text)[-1200:].strip()
             job.note = "可在「设置 → 网络」里换一条线路后重试" if any(
-                hint in (err_text or raw_out).lower()
+                hint in text.lower()
                 for hint in ("timeout", "timed out", "no such host", "connection", "tls", "cloudflare", "challenged", "502", "503")
             ) else ""
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -368,7 +378,7 @@ class DownloadManager:
             self._emit(job)
             return
 
-        produced = Path(payload.get("path") or "")
+        produced = salvaged
         final_path = produced
         if produced.is_file():
             final_path = self._unique(job.directory / produced.name)
@@ -390,7 +400,12 @@ class DownloadManager:
         notes = []
         weread = payload.get("weread") if isinstance(payload.get("weread"), dict) else None
         if weread:
-            notes.append("已导入微信读书" if weread.get("imported") else f"微信读书导入失败：{weread.get('error', '')}")
+            if weread.get("imported"):
+                notes.append("已导入微信读书")
+            else:
+                notes.append("微信读书导入失败：" + zlibcli.weread_hint(str(weread.get("error", ""))))
+        if code != 0 and not weread:
+            notes.append("下载组件报了错，但文件已经完整保存")
         if payload.get("isbn"):
             notes.append("已写入 ISBN")
         job.note = "；".join(notes)

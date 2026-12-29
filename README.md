@@ -8,8 +8,8 @@
 
 ## 下载即用
 
-到 [Releases](../../releases/latest) 下载 **`Shuge-1.0.4.exe`**（即书阁主程序，约 20 MB，单文件，内置内核，无需安装 Python 或 Go）。
-旁边附 `Shuge-1.0.4-manual.txt`，是首次使用的图文说明（GitHub 的 Release 资产名只接受 ASCII，所以文件名叫 `Shuge`，程序里显示的仍是「书阁」）。
+到 [Releases](../../releases/latest) 下载 **`Shuge-1.0.5.exe`**（即书阁主程序，约 20 MB，单文件，内置内核，无需安装 Python 或 Go）。
+旁边附 `Shuge-1.0.5-manual.txt`，是首次使用的图文说明（GitHub 的 Release 资产名只接受 ASCII，所以文件名叫 `Shuge`，程序里显示的仍是「书阁」）。
 
 书阁没有代码签名，第一次运行 Windows 可能提示「已保护你的电脑」，点「更多信息 → 仍要运行」即可；
 也可以在文件属性里勾选「解除锁定」再打开。
@@ -39,6 +39,26 @@
 ![下载队列](docs/img/03-queue.png)
 
 
+## Android 版（APK）
+
+手机端不是把桌面界面压扁，而是一套**只做三件事**的独立界面：输入书名 → 搜索 → 下载。
+到 [Releases](../../releases/latest) 下载 **`Shuge-1.0.5-android.apk`**（约 13.6 MB，含 arm64-v8a 与 armeabi-v7a
+两套原生库，Android 6.0 及以上）。
+
+- **三个标签页**：搜索（结果列表 + 详情弹层）、下载（进度 / 已完成记录，重启后仍在）、我的（账号、下载额度、线路、下载位置）。
+  没有收藏、推荐、榜单，也没有微信读书——手机上不需要。
+- **一个按钮四种状态**：列表和详情里的下载键会跟着任务走：`下载` → `42%`（带填充进度）→ `打开` → 失败时为 `重试`。
+- **内核没有换**：桌面版那颗 Go 内核用 NDK 交叉编译成 Android 原生可执行文件，按 Android 的规则改名 `libshugekernel.so`
+  放进 `jniLibs`，运行时从 `nativeLibraryDir` 执行。Java 只做三件事：调内核、把桌面版的本地接口实现一遍、用 WebView 装界面。
+- **界面是独立的**：`android/ui` 下四个文件（`index.html` / `style.css` / `app.js` / `bridge.js`），原生 JS、无构建步骤，
+  ES5 写法，老 WebView 也能跑。`bridge.js` 把 `window.Shuge.request(...)` 包成 Promise，其余全部是普通 DOM 操作。
+- **跟随系统深浅色**：`prefers-color-scheme` 切换配色，同时通过桥接把状态栏、导航栏一起换掉，深色下不会留一条亮边。
+- **下载到手机**：默认存到 `Download/书阁`，完成后点「打开」交给系统里能读该格式的应用；拿不到公共目录权限时退回应用自己的目录。
+- **失败说人话**：内核的英文报错统一翻译成中文；封面取不到时显示带书名首字的占位块，等 3 秒还没出来会改走本地缓存再试一次。
+
+![手机首页](docs/img/08-android-home.png)
+![手机搜索](docs/img/09-android-search.png)
+![手机详情](docs/img/10-android-detail.png)
 
 ## 线路（域名）
 
@@ -102,6 +122,7 @@ Z-Library 的入口域名换得勤，同一时间往往只有一两条能用，�
 - 想彻底清除：退出书阁后删掉 `%APPDATA%\Shuge` 与 `%USERPROFILE%\.config\zlib` 两个文件夹即可，等同于注销。
 - 换机器或重装系统，把这两处一起带走就等于带着登录状态；只想清登录、保留设置，就只删 `session.json`。
 - 本仓库的截图与演示数据都使用虚构账号（`reader@example.com`），不含任何真实用户信息。
+- Android 版同一套规则：会话与设置在应用私有目录（`/data/data/com.king.shuge/`）里，卸载即彻底清除，不需要手动删文件。
 
 ## 从源码运行
 
@@ -124,6 +145,16 @@ python build.py
 产物：`dist/书阁.exe` + `dist/使用说明.txt`。脚本会清理旧产物、内置 `vendor/zlib.exe` 与 `app/ui` 资源、
 带图标一次性打包成单文件。
 
+Android 包不用 Gradle，走 `aapt2 → javac → d8 → 组装 → zipalign → apksigner` 这一串原生工具
+（只需要 JDK 8、SDK 里的 `android.jar` 和任一份 build-tools）：
+
+```bash
+./android/build_kernel.sh      # 先把内核交叉编译成 android/prebuilt/*.so
+python android/build_apk.py    # 再出 dist/Shuge-1.0.5-android.apk
+```
+
+内核源码不随仓库走（和 `vendor/zlib.exe` 一样），`build_kernel.sh` 靠 `ZLIB_SRC` / `NDK` 两个环境变量指向本地副本。
+
 ## 结构
 
 ```
@@ -142,6 +173,12 @@ app/
   ui/                界面（原生 HTML/CSS/JS，无构建步骤）
   assets/            图标
 vendor/zlib.exe      内置内核（上游 Release，MIT），构建前用脚本拉取
+android/             Android 应用：Manifest、Java 接口层、手机端页面、手工打包脚本
+  src/com/king/shuge/  Kernel(调内核) Api(本地接口) Jobs(队列+完成记录) Covers(封面) Lines(线路) MainActivity(WebView)
+  ui/                手机端页面：index.html / style.css / app.js / bridge.js（原生 JS，无构建）
+  build_kernel.sh    交叉编译内核 → prebuilt/*.so
+  build_apk.py       aapt2/javac/d8/zipalign/apksigner 七步出包
+  prebuilt/          交叉编译产物（不进仓库）
 tools/               开发辅助：界面截图、打开位置回归检查（不随软件发布）
 docs/img/            README 截图（全部用演示数据拍摄）
 ```
@@ -163,6 +200,9 @@ docs/img/            README 截图（全部用演示数据拍摄）
 - 微信读书导入依赖其非公开接口，微信风控要求验证时可能失败。
 - 自动发送到 Kindle 已移除：该功能需要在命令行单独配置 Kindle 邮箱与 SMTP，普通用户几乎用不到。
 - 可执行文件未签名，首次运行需要手动放行 SmartScreen。
+- Android 版是新加的平台，界面按 390×844 逐页核对过；各机型 WebView 版本差异（尤其封面加载与存储权限）
+  可能还需要打磨，遇到问题欢迎提 issue。
+- 手机端只有搜索与下载，不提供收藏 / 推荐 / 榜单 / 微信读书；已有的下载记录会保留在「下载」页，删掉文件后自动消失。
 
 ## 版权
 
